@@ -1,0 +1,333 @@
+"""Camera tracking, stabilizing and restoring the camera move.
+
+When a shot's camera pans or tilts, a model that regenerates a region has to reproduce that move inside the region,
+and it rarely does so exactly: the new material slowly slides against the film around it. These nodes take the move
+out first and put it back afterwards.
+
+- Track Camera measures, for every frame, the homography that maps it onto a reference frame. It tracks features
+  outside an exclude mask (the region you replace, people walking), fits each frame to the previous one, then refines
+  every frame directly against the reference so the error doesn't build up over the shot.
+- Stabilize warps frames (and a mask) onto the reference frame, so the camera holds still. Areas that the camera
+  never saw in a frame are filled from the nearest edge and can be added to the mask so a model regenerates them.
+- Restore Camera Move warps frames back with the same track, so the result moves exactly like the film again.
+
+A pan or tilt from a fixed point is a homography for the whole picture, whatever the depth. A camera that also moves
+through space (a dolly, handheld) shows parallax, and one homography can then only hold one plane still. Exclude
+the parts at other depths or accept a little residual motion there.
+"""
+
+import cv2
+import numpy as np
+import torch
+
+import comfy.utils
+from comfy_api.latest import io
+
+CATEGORY = "FilmComp/Camera"
+CameraTrack = io.Custom("FILMCOMP_CAMERA_TRACK")
+MODELS = ["homography (pan, tilt, zoom)", "similarity (move, rotate, scale)", "translation"]
+
+
+def _gray(img):
+    """[H, W, 3] float 0-1 tensor -> uint8 gray numpy."""
+    a = (img[..., :3].clamp(0, 1) * 255).round().byte().cpu().numpy()
+    return cv2.cvtColor(a, cv2.COLOR_RGB2GRAY)
+
+
+def _fit(src, dst, model):
+    """(3x3 matrix mapping src points onto dst points, inlier count), fitted robustly; (None, 0) if the fit fails."""
+    if len(src) < 12:
+        return None, 0
+    if model == MODELS[0]:
+        H, inl = cv2.findHomography(src, dst, cv2.RANSAC, 1.0, maxIters=4000, confidence=0.999)
+    elif model == MODELS[1]:
+        A, inl = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=1.0)
+        H = None if A is None else np.vstack([A, [0, 0, 1]])
+    else:
+        d = dst - src
+        med = np.median(d, 0)
+        inl = (np.abs(d - med).max(1) < 1.0)
+        med = d[inl].mean(0) if inl.sum() >= 6 else med
+        H = np.array([[1, 0, med[0]], [0, 1, med[1]], [0, 0, 1]], np.float64)
+    if H is None:
+        return None, 0
+    return H.astype(np.float64), int(np.asarray(inl).sum())
+
+
+def _flow_pairs(a, b, mask, max_pts=3000):
+    """Features in a (where mask is 255), tracked into b with a forward-backward check -> (pts_a, pts_b)."""
+    p = cv2.goodFeaturesToTrack(a, max_pts, 0.005, 7, mask=mask, blockSize=7)
+    if p is None:
+        return np.zeros((0, 2), np.float32), np.zeros((0, 2), np.float32)
+    lk = dict(winSize=(21, 21), maxLevel=4, criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 40, 0.01))
+    q, st, _ = cv2.calcOpticalFlowPyrLK(a, b, p, None, **lk)
+    r, st2, _ = cv2.calcOpticalFlowPyrLK(b, a, q, None, **lk)
+    ok = (st[:, 0] == 1) & (st2[:, 0] == 1) & (np.linalg.norm((r - p)[:, 0], axis=1) < 0.3)
+    return p[ok, 0], q[ok, 0]
+
+
+def _warp(img, H, size, interp=cv2.INTER_CUBIC, border=cv2.BORDER_REPLICATE):
+    return cv2.warpPerspective(img, H, size, flags=interp, borderMode=border)
+
+
+class TrackCamera(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="FilmCompTrackCamera",
+            display_name="FilmComp: Track Camera",
+            category=CATEGORY,
+            description="Measures the camera move of a shot: for every frame, the transform that lines it up with a "
+                        "reference frame. Tracks features outside the exclude mask (the region you replace, moving "
+                        "people), then refines every frame against the reference so errors don't add up. Feed the "
+                        "track to Stabilize and to Restore Camera Move.",
+            inputs=[
+                io.Image.Input("frames", tooltip="The shot."),
+                io.Mask.Input("exclude", optional=True,
+                              tooltip="Areas not to track: the region you replace, people, anything that moves on its "
+                                      "own (one mask for the whole shot or one per frame)."),
+                io.Combo.Input("model", options=MODELS, default=MODELS[0],
+                               tooltip="homography: pans, tilts and zooms (exact for a camera turning on a tripod). "
+                                       "similarity: shift, rotation and scale only. translation: shift only."),
+                io.Int.Input("reference_frame", default=-1, min=-1, max=100000,
+                             tooltip="Frame the others are lined up with. -1 = the frame in the middle of the camera "
+                                     "path, which keeps the areas the camera never saw as small as possible."),
+                io.Int.Input("exclude_grow", default=24, min=0, max=400,
+                             tooltip="Grow the exclude mask by this many px before tracking."),
+            ],
+            outputs=[CameraTrack.Output(display_name="track"), io.String.Output(display_name="report")],
+        )
+
+    @classmethod
+    def execute(cls, frames, model, reference_frame, exclude_grow, exclude=None) -> io.NodeOutput:
+        n, Hh, Ww = frames.shape[0], frames.shape[1], frames.shape[2]
+        gray = [_gray(frames[t]) for t in range(n)]
+
+        def keep(t):
+            m = np.full((Hh, Ww), 255, np.uint8)
+            if exclude is not None:
+                e = exclude[min(t, exclude.shape[0] - 1)]
+                if e.shape != (Hh, Ww):
+                    e = torch.nn.functional.interpolate(e[None, None].float(), size=(Hh, Ww), mode="bilinear")[0, 0]
+                e = (e.cpu().numpy() > 0.01).astype(np.uint8)
+                if exclude_grow > 0:
+                    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * exclude_grow + 1, 2 * exclude_grow + 1))
+                    e = cv2.dilate(e, k)
+                m[e > 0] = 0
+            return m
+
+        pbar = comfy.utils.ProgressBar(2 * n)
+        # 1. frame to frame, chained: to_first[t] maps frame t onto frame 0
+        to_first = [np.eye(3)]
+        for t in range(1, n):
+            a, b = _flow_pairs(gray[t - 1], gray[t], keep(t - 1))
+            H, _ = _fit(b, a, model)                    # frame t -> frame t-1
+            to_first.append(to_first[-1] @ (H if H is not None else np.eye(3)))
+            pbar.update(1)
+        # 2. reference: the frame nearest the middle of the path (of the picture center)
+        c = np.array([Ww / 2, Hh / 2, 1.0])
+        pos = np.array([(M @ c)[:2] / (M @ c)[2] for M in to_first])
+        if reference_frame < 0 or reference_frame >= n:
+            mid = (pos.min(0) + pos.max(0)) / 2
+            ref = int(np.argmin(np.abs(pos - mid).max(1)))
+        else:
+            ref = reference_frame
+        inv_ref = np.linalg.inv(to_first[ref])
+        mats = [inv_ref @ M for M in to_first]          # frame t -> reference frame
+        # 3. refine each frame directly against the reference (removes drift from chaining)
+        ref_keep = keep(ref)
+        resid, inliers = [], []
+        size = (Ww, Hh)
+        for t in range(n):
+            if t == ref:
+                mats[t] = np.eye(3)
+                resid.append(0.0)
+                inliers.append(-1)
+                pbar.update(1)
+                continue
+            for _ in range(2):
+                wt = _warp(gray[t], mats[t], size, interp=cv2.INTER_LINEAR, border=cv2.BORDER_CONSTANT)
+                valid = _warp(np.full_like(gray[t], 255), mats[t], size, interp=cv2.INTER_NEAREST,
+                              border=cv2.BORDER_CONSTANT)
+                valid = cv2.erode(valid, np.ones((15, 15), np.uint8))
+                a, b = _flow_pairs(gray[ref], wt, cv2.bitwise_and(ref_keep, valid))
+                C, k = _fit(b, a, model)                # warped frame t -> reference
+                if C is None:
+                    break
+                mats[t] = C @ mats[t]
+            a, b = _flow_pairs(gray[ref], _warp(gray[t], mats[t], size, interp=cv2.INTER_LINEAR,
+                                                border=cv2.BORDER_CONSTANT), ref_keep)
+            d = np.linalg.norm(a - b, axis=1) if len(a) else np.zeros(1)
+            resid.append(float(np.median(d)))
+            inliers.append(len(a))
+            pbar.update(1)
+        mats = [M / M[2, 2] for M in mats]
+        shift = np.array([(M @ c)[:2] / (M @ c)[2] - c[:2] for M in mats])
+        S = np.diag([1 / 8, 1 / 8, 1.0])
+        unseen = 0.0
+        for M in mats:
+            v = _warp(np.ones((Hh // 8, Ww // 8), np.uint8), S @ M @ np.linalg.inv(S), (Ww // 8, Hh // 8),
+                      interp=cv2.INTER_NEAREST, border=cv2.BORDER_CONSTANT)
+            unseen = max(unseen, 1 - float(v.mean()))
+        track = {"model": model, "reference": ref, "width": Ww, "height": Hh, "matrices": [M.tolist() for M in mats]}
+        ox, oy, cw, ch = _margins(track)
+        rep = ["Track Camera: %d frames, %s, reference frame %d" % (n, model.split(" (")[0], ref),
+               "Camera path (picture center relative to the reference, px): x %+.1f to %+.1f, y %+.1f to %+.1f"
+               % (shift[:, 0].min(), shift[:, 0].max(), shift[:, 1].min(), shift[:, 1].max()),
+               "Fit to the reference: median residual %.2f px (worst frame %.2f px, frame %d)"
+               % (float(np.median(resid)), max(resid), int(np.argmax(resid))),
+               "Up to %.1f%% of the picture is unseen in the frames furthest from the reference." % (100 * unseen),
+               "Every frame fits on a %dx%d stabilized canvas: margins %d px left, %d top, %d right, %d bottom. "
+               "A point (x, y) of the reference frame is at (x + %d, y + %d) on it."
+               % (cw, ch, ox, oy, cw - Ww - ox, ch - Hh - oy, ox, oy)]
+        text = "\n".join(rep)
+        return io.NodeOutput(track, text, ui={"text": (text,)})
+
+
+def _margins(track):
+    """Offset (x, y) and size (w, h) of a canvas that holds every frame warped onto the reference, in multiples of 8."""
+    W, H = track["width"], track["height"]
+    corners = np.array([[0, 0, 1], [W, 0, 1], [0, H, 1], [W, H, 1]], np.float64).T
+    lo, hi = np.zeros(2), np.array([W, H], np.float64)
+    for M in track["matrices"]:
+        p = np.array(M) @ corners
+        p = p[:2] / p[2]
+        lo, hi = np.minimum(lo, p.min(1)), np.maximum(hi, p.max(1))
+    ox, oy = (int(np.ceil(-v / 8.0)) * 8 for v in lo)
+    cw = int(np.ceil((hi[0] + ox) / 8.0)) * 8
+    ch = int(np.ceil((hi[1] + oy) / 8.0)) * 8
+    return ox, oy, cw, ch
+
+
+def _shifted(track, t, ox, oy):
+    return np.array([[1, 0, ox], [0, 1, oy], [0, 0, 1]], np.float64) @ np.array(track["matrices"][t])
+
+
+def _mask_np(mask, t, H, W):
+    m = mask[min(t, mask.shape[0] - 1)].float()
+    if m.shape != (H, W):
+        m = torch.nn.functional.interpolate(m[None, None], size=(H, W), mode="bilinear")[0, 0]
+    return m.cpu().numpy().astype(np.float32)
+
+
+def _check(track, frames):
+    if frames.shape[1] != track["height"] or frames.shape[2] != track["width"]:
+        raise ValueError("The frames are %dx%d but the track was measured on %dx%d."
+                         % (frames.shape[2], frames.shape[1], track["width"], track["height"]))
+    if frames.shape[0] > len(track["matrices"]):
+        raise ValueError("%d frames but the track has only %d." % (frames.shape[0], len(track["matrices"])))
+
+
+class Stabilize(io.ComfyNode):
+    MASK_MODES = ["all frames combined", "per frame"]
+    CANVAS = ["add margins so every frame fits", "same size as the frames"]
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="FilmCompStabilize",
+            display_name="FilmComp: Stabilize",
+            category=CATEGORY,
+            description="Warps frames onto the track's reference frame so the camera holds still. By default the "
+                        "canvas gets margins so that every frame fits whole: nothing a frame shows is cut off, so "
+                        "Restore Camera Move can bring every pixel back. Areas the camera didn't see in a frame are "
+                        "filled from the nearest edge; mark_unseen adds them to the mask so a model regenerates them. "
+                        "offset_x/offset_y say where the reference frame sits on the canvas (add them to a box you "
+                        "drew on the frame).",
+            inputs=[
+                io.Image.Input("frames"),
+                CameraTrack.Input("track"),
+                io.Mask.Input("mask", optional=True,
+                              tooltip="A mask in the shot's own frame (one or one per frame), e.g. the region to "
+                                      "regenerate. It is warped the same way."),
+                io.Combo.Input("mask_mode", options=cls.MASK_MODES, default=cls.MASK_MODES[0],
+                               tooltip="all frames combined: one mask that covers the warped mask of every frame "
+                                       "(for a model that takes one region for the whole shot). per frame: one "
+                                       "warped mask per frame."),
+                io.Boolean.Input("mark_unseen", default=True,
+                                 tooltip="Add the areas the camera didn't see to the mask, at full strength."),
+                io.Combo.Input("canvas", options=cls.CANVAS, default=cls.CANVAS[0],
+                               tooltip="add margins: a canvas big enough for every frame (needed when the region "
+                                       "reaches the edge of the picture). same size: the reference frame only; the "
+                                       "parts of other frames that fall outside it are lost."),
+            ],
+            outputs=[io.Image.Output(display_name="frames"), io.Mask.Output(display_name="mask"),
+                     io.Mask.Output(display_name="unseen"), io.Int.Output(display_name="offset_x"),
+                     io.Int.Output(display_name="offset_y")],
+        )
+
+    @classmethod
+    def execute(cls, frames, track, mask_mode, mark_unseen, canvas=CANVAS[0], mask=None) -> io.NodeOutput:
+        _check(track, frames)
+        n, H, W = frames.shape[0], frames.shape[1], frames.shape[2]
+        ox, oy, CW, CH = _margins(track) if canvas == cls.CANVAS[0] else (0, 0, W, H)
+        out = torch.empty((n, CH, CW, frames.shape[3]), dtype=frames.dtype)
+        masks, unseen = [], []
+        ones = np.ones((H, W), np.float32)
+        pbar = comfy.utils.ProgressBar(n)
+        for t in range(n):
+            M = _shifted(track, t, ox, oy)
+            img = frames[t].cpu().numpy()
+            out[t] = torch.from_numpy(np.clip(_warp(img, M, (CW, CH)), 0, 1))
+            seen = _warp(ones, M, (CW, CH), interp=cv2.INTER_LINEAR, border=cv2.BORDER_CONSTANT)
+            unseen.append(np.clip(1 - seen, 0, 1))
+            if mask is not None:
+                masks.append(_warp(_mask_np(mask, t, H, W), M, (CW, CH), interp=cv2.INTER_LINEAR,
+                                   border=cv2.BORDER_CONSTANT))
+            pbar.update(1)
+        unseen = np.stack(unseen)
+        m = np.stack(masks) if masks else np.zeros_like(unseen)
+        if mask_mode == cls.MASK_MODES[0]:
+            m = m.max(0, keepdims=True)
+            if mark_unseen:
+                m = np.maximum(m, (unseen.max(0, keepdims=True) > 0.001).astype(np.float32))
+        elif mark_unseen:
+            m = np.maximum(m, (unseen > 0.001).astype(np.float32))
+        return io.NodeOutput(out, torch.from_numpy(np.clip(m, 0, 1)), torch.from_numpy(unseen), ox, oy)
+
+
+class RestoreCameraMove(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="FilmCompRestoreCameraMove",
+            display_name="FilmComp: Restore Camera Move",
+            category=CATEGORY,
+            description="Warps stabilized frames back with the same track, so they move exactly like the original "
+                        "shot again. Use it on the result of whatever you did on the stabilized frames (with or "
+                        "without Stabilize's margins; it tells them apart by size).",
+            inputs=[
+                io.Image.Input("frames", tooltip="Frames in the stabilized (reference) frame."),
+                CameraTrack.Input("track"),
+                io.Mask.Input("mask", optional=True, tooltip="A stabilized mask to bring back too (one or per frame)."),
+            ],
+            outputs=[io.Image.Output(display_name="frames"), io.Mask.Output(display_name="mask")],
+        )
+
+    @classmethod
+    def execute(cls, frames, track, mask=None) -> io.NodeOutput:
+        n, CH, CW = frames.shape[0], frames.shape[1], frames.shape[2]
+        W, H = track["width"], track["height"]
+        ox, oy, mw, mh = _margins(track)
+        if (CW, CH) == (W, H):
+            ox = oy = 0
+        elif (CW, CH) != (mw, mh):
+            raise ValueError("The frames are %dx%d; this track's stabilized canvas is %dx%d (or %dx%d without "
+                             "margins)." % (CW, CH, mw, mh, W, H))
+        if n > len(track["matrices"]):
+            raise ValueError("%d frames but the track has only %d." % (n, len(track["matrices"])))
+        out = torch.empty((n, H, W, frames.shape[3]), dtype=frames.dtype)
+        masks = []
+        pbar = comfy.utils.ProgressBar(n)
+        for t in range(n):
+            Mi = np.linalg.inv(_shifted(track, t, ox, oy))
+            out[t] = torch.from_numpy(np.clip(_warp(frames[t].cpu().numpy(), Mi, (W, H)), 0, 1))
+            if mask is not None:
+                masks.append(_warp(_mask_np(mask, t, CH, CW), Mi, (W, H), interp=cv2.INTER_LINEAR,
+                                   border=cv2.BORDER_CONSTANT))
+            pbar.update(1)
+        m = torch.from_numpy(np.clip(np.stack(masks), 0, 1)) if masks else torch.zeros((n, H, W))
+        return io.NodeOutput(out, m)
+
+
+NODES = [TrackCamera, Stabilize, RestoreCameraMove]

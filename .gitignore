@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.mp4
+!examples/media/*.mp4
+*.png
+!docs/**/*.png
+
+# our own build scripts (layout, examples, scene assembly): kept locally, not part of the node pack
+tools/
