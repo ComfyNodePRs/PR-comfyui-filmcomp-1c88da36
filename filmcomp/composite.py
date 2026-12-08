@@ -245,7 +245,11 @@ def _smoothed_match(original, generated, hard_all, newp_all, om, gm, pm, exclude
         m_g = (gen * ring).sum(dim=(2, 3)) / c
         s_p = (((plate - m_p[..., None, None]) ** 2) * ring).sum(dim=(2, 3)).div(c).sqrt()
         s_g = (((gen - m_g[..., None, None]) ** 2) * ring).sum(dim=(2, 3)).div(c).sqrt()
-        mp.append(m_p.cpu()); mg.append(m_g.cpu()); sp.append(s_p.cpu()); sg.append(s_g.cpu()); cnts.append(c.cpu())
+        mp.append(m_p.cpu())
+        mg.append(m_g.cpu())
+        sp.append(s_p.cpu())
+        sg.append(s_g.cpu())
+        cnts.append(c.cpu())
         if local_match > 0 and matte == "per frame":
             g2 = gen
             if color_match:
