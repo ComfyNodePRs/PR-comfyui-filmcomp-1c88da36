@@ -2195,8 +2195,7 @@
     40
    ]
   },
-  "reroutes": [],
-  "linkExtensions": []
+  "reroutes": null
  },
  "version": 0.4
 }
