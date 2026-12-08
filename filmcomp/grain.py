@@ -61,6 +61,13 @@ class _Filters:
         l = self.blur(x.mean(0, keepdim=True), 2.0)[0]
         return self.flat(x) & (l > CLIP_LO) & (l < CLIP_HI)
 
+    def still(self, a, b):
+        """[H, W] bool: where two neighboring frames differ by grain only. The mean absolute difference over a few
+        pixels sits at the grain's typical level wherever the picture holds still; a passing car, swaying leaves or
+        texture under a drifting camera push it far above that, and would otherwise be measured as coarse grain."""
+        d = self.blur((a - b).abs().mean(0, keepdim=True), 2.0)[0]
+        return d < 3.0 * d.flatten()[::7].median()
+
     def flat(self, x):
         """[H, W] bool: no edges or texture nearby (low gradient of the smoothed luma, 35th percentile)."""
         l = self.blur(x.mean(0, keepdim=True), 2.0)[None]
@@ -139,7 +146,7 @@ class _Matcher:
             for t in range(1, min(21, self.n)):
                 _, _, ring = self.masks(t)
                 c, p = self.frame(t, film), self.frame(t - 1, film)
-                m = ring & self.f.measurable(c)
+                m = ring & self.f.measurable(c) & self.f.still(c, p)
                 if int(m.sum()) > 256:
                     acc.append(self.f.band(c - p, 0.8, 1.8)[:, m])
             self.corr = torch.corrcoef(torch.cat(acc, 1)) if acc else torch.eye(3, device=dev)
@@ -195,6 +202,8 @@ class _Matcher:
             g, gp = self.frame(t, self.render), self.frame(j, self.render)
             fo = ring & f.measurable(fc)
             fi = core & f.measurable(g)
+            if s.moving:
+                fo, fi = fo & f.still(fc, fp), fi & f.still(g, gp)
             if s.moving:
                 tf = torch.stack([_robust(f.band((fc - fp) / math.sqrt(2), lo, hi), fo) for lo, hi in BANDS]) ** 2
                 tg = torch.stack([_robust(f.band((g - gp) / math.sqrt(2), lo, hi), fi) for lo, hi in BANDS]) ** 2
@@ -271,9 +280,12 @@ def _sample_frames(n, per=12, windows=3):
 DETECT_ROUNDS = 3
 
 
-def _detect(m, base, seed, rounds=DETECT_ROUNDS, min_px=3000, pbar=None):
-    """Calibrate tone levels, gains by brightness and by grain size. Returns (settings, notes)."""
+def _detect(m, base, seed, rounds=DETECT_ROUNDS, min_px=500, pbar=None):
+    """Calibrate tone levels, gains by brightness and by grain size. Returns (settings, notes). A tone counts as measured
+    with at least min_px flat pixels per frame in both the film and the region: a bright ring around a dark region
+    otherwise calibrates on a few hundred pixels of edges."""
     runs = _sample_frames(m.n)
+    measured = sum(len(r) - 1 for r in runs)   # the first frame of each run has no neighbor to compare
     tones = m.region_tones([t for r in runs for t in r[::3]])
     notes = []
     if tones.size < 200:
@@ -291,9 +303,10 @@ def _detect(m, base, seed, rounds=DETECT_ROUNDS, min_px=3000, pbar=None):
             a, b = m.run(r, s, seed, stats=True, pbar=pbar)
             sums += a
             cnt += b
-        ok = (cnt[0] >= min_px) & (cnt[1] >= min_px)             # tones measured in both film and ours
+        ok = (cnt[0] >= min_px * measured) & (cnt[1] >= min_px * measured)   # tones measured in both film and ours
         if not ok.any():
-            notes.append("auto: no brightness range has enough flat pixels in both the film and the region")
+            notes.append("auto: no brightness range has enough flat pixels in both the film and the region, kept the "
+                         "current values (try a wider measure_ring)")
             return base, notes
         mean = sums[:, :3] / np.maximum(cnt[:, None, :], 1)      # [kind, size, tone]
         film, ours, own = mean[0], mean[1], mean[2]
@@ -374,7 +387,9 @@ class FilmGrainMatch(io.ComfyNode):
                 io.Boolean.Input("edge_grain", default=True,
                                  tooltip="Add grain back along the soft edge, where film and render grain partly cancel."),
                 io.Int.Input("measure_ring", default=200, min=20, max=2000,
-                             tooltip="The film's grain is measured in a ring this wide (px) around the region."),
+                             tooltip="The film's grain is measured in a ring this wide (px) around the region, by brightness. "
+                                     "Widen it when the region is much darker or brighter than its surroundings, "
+                                     "such as a dark sign against the sky."),
                 io.Int.Input("seed", default=0, min=0, max=0xffffffff, control_after_generate=True),
             ],
             outputs=[io.Image.Output(display_name="composite"), io.String.Output(display_name="report")],

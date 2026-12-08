@@ -28,8 +28,10 @@ The SAM 3 nodes are part of core ComfyUI.
 
 ## Examples
 
-The three workflows in `examples/` run on *Freeway Driving* (Fass-Levy Films, 1959), a public-domain 16 mm film from
-the [Prelinger Archives](https://archive.org/details/202248_Freeway_Driving). Copy the clips in
+The workflows in `examples/` run on two public-domain 16 mm films from the Prelinger Archives:
+[*Freeway Driving*](https://archive.org/details/202248_Freeway_Driving) (Fass-Levy Films, 1959) and
+[*Europe at Your Window*](https://archive.org/details/202272_Europe_At_Your_Window) (Kenneth Richter for Linjebuss,
+1950). Copy the clips in
 [`examples/media/`](https://github.com/bardisty/comfyui-filmcomp/tree/main/examples/media) to
 `ComfyUI/input/filmcomp_examples/`, then drag a workflow into ComfyUI. Each step shows its result in a Preview Video
 node, so you can watch what it does. The times are on an RTX 5080.
@@ -40,6 +42,15 @@ node, so you can watch what it does. The times are on an RTX 5080.
   match the film. It needs the models from ComfyUI's H3 image-to-video template (170 s).
 - **03 Finish a generated shot** runs the same finish on example 02's render, which is included, so it needs only
   FilmComp (70 s).
+- **04 Remove two cyclists from a moving shot** follows a pan along a Copenhagen quay and fills in the cyclists with
+  the quay, railing and road from the frames before and after. It needs only FilmComp, core ComfyUI and SAM 3 (85 s).
+- **05 Replace a person** puts an older man in a young man's seat on a carriage ride through Paris, with his face
+  refined and the woman beside him left as real film. It needs the MiniMax H3 models, the
+  [ComfyUI-Viggle-Animate-H3](https://github.com/Saganaki22/ComfyUI-Viggle-Animate-H3) pack and two of my other packs,
+  [MiniMax H3 Pro](https://github.com/bardisty/comfyui-minimax-h3-pro) and
+  [Photo Finish](https://github.com/bardisty/comfyui-photo-finish) (about 12 min, 5 of them for the Viggle render).
+- **06 Change a sign in a moving shot** makes an overhead freeway sign read Hollywood Freeway and Ventura Freeway while
+  the camera drifts under it. It needs the MiniMax H3 models and MiniMax H3 Pro (330 s).
 
 ![The 1959 shot with passing cars, next to the result with the traffic removed](docs/images/example_traffic.webp)
 
@@ -48,6 +59,12 @@ This is the core of example 01 in ComfyUI, from the SAM 3 masks to Film Grain Ma
 ![Example 01's core nodes in ComfyUI: SAM 3 car masks, Track Camera, Stabilize, Clean Static Area, Restore Camera Move and Film Grain Match, wired together](docs/images/example_workflow.png)
 
 ![The end of the 1959 shot cutting into its continuation: the raw H3 render, and the same frames finished with FilmComp](docs/images/example_continue.webp)
+
+![The 1950 pan along the Nyhavn quay with two cyclists, next to the same pan with the cyclists removed](docs/images/example_cyclists.webp)
+
+![The 1950 carriage ride with the young man, next to the result with an older man in his place](docs/images/example_replace.webp)
+
+![The 1959 freeway sign reading Pasadena and Harbor Freeway, next to the result reading Hollywood and Ventura Freeway](docs/images/example_sign.webp)
 
 ## Recipes
 
@@ -65,6 +82,8 @@ Each node does one job, and the order matters more than any single setting. (cor
 4. **Match Motion Blur**, then **Film Grain Match**, both on the composite's matte.
 5. **Write Video**.
 
+Example 05 follows these steps, with H3-Image and Viggle-Animate making the render.
+
 ### Regenerate a region when the camera moves
 
 ![Example 01 step by step: stabilized canvas, SAM 3 car masks, Clean Static Area, and the restored, grained result](docs/images/recipe_region.jpg)
@@ -79,7 +98,10 @@ Each node does one job, and the order matters more than any single setting. (cor
 5. **Restore Camera Move** with the same track, so the new material moves with the film.
 6. **Match Motion Blur**, **Film Grain Match** and **Write Video**.
 
-The picture shows example 01, which skips steps 3 and 4 because it only removes things.
+The picture shows example 01, which skips steps 3 and 4 because it only removes things. Example 06 skips steps 2
+and 3 instead, because nothing covers the sign, and runs H3 twice in step 4: a preview at half size, then a hi-res pass
+with MiniMax H3 Pro's Region Hi-Res Latent. It also leaves out Film Grain Match, because the hi-res pass refines the real
+footage at denoise 0.4 and keeps the film's grain.
 
 ### Finish a generated shot
 
@@ -159,9 +181,16 @@ region, and **Write Video**.
   Keep `percentile` at 50, because lower values pick up the colors of whatever passed in front.
 - Film Grain Match's auto_detect writes its values into the node and turns itself off. Start from those values and
   tune by eye on the encoded video.
+- Film Grain Match measures the film's grain by brightness, in a ring around the region. If the region is much darker
+  or brighter than everything near it, such as a dark sign against the sky, widen `measure_ring` until the report
+  compares the region's tones.
 - Match Motion Blur defaults to a 0.2 shutter. A 180-degree shutter is 0.5, but optical flow overstates motion where
   hands cross a face, and 0.5 made a face too soft.
 - Add grain once, last. Motion blur smears any grain added before it.
+- When someone who looks like the person you replace walks behind them, track the original person with `max_objects`
+  1. Otherwise the passer-by is replaced too wherever they touch the person's outline.
+- Temporal Clean Plate's exclude mask keeps other people out of the fill, but if they stand where the removed person
+  passes, nothing can fill those pixels. Leave it empty when they are far enough back to look like background.
 
 ## Video I/O
 
