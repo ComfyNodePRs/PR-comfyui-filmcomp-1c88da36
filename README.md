@@ -1,4 +1,6 @@
-# <img src="docs/images/icon.png" width="40" align="center"> FilmComp
+<p align="center"><img src="docs/images/icon.png" width="128" alt=""></p>
+
+<h1 align="center">FilmComp</h1>
 
 FilmComp is a set of ComfyUI nodes that make generated video hold up next to real film footage, whether that's a
 replaced person, a regenerated region or a whole generated shot. They match the footage's color, grain, sharpness,
